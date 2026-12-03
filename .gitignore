@@ -1,0 +1,10 @@
+keystore.jks
+*.jks
+build/
+dist/
+*.apk
+*.idsig
+local.properties
+__pycache__/
+*.pyc
+libs/*.jar

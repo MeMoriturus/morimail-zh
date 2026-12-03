@@ -1,0 +1,16 @@
+MoriMail 在构建时下载 Jakarta Mail for Android（android-mail.jar / android-activation.jar，1.6.7）。
+
+Jakarta Mail 的声明
+-------------------------
+本内容由 Jakarta Mail 项目制作和维护。
+项目主页：https://projects.eclipse.org/projects/ee4j.mail
+Jakarta Mail 是 Eclipse Foundation 的商标。
+全部内容归各自作者或其雇主所有。
+Jakarta Mail 以 Eclipse Public License v. 2.0、GNU General Public
+License v. 2.0 带 Classpath Exception、Eclipse Distribution License
+v. 1.0 提供。全文见：
+third-party/jakarta-mail/LICENSE.md 和 third-party/jakarta-mail/NOTICE.md。
+分发二进制时请保留这些声明。
+
+jsoup 1.18.3（libs/jsoup-1.18.3.jar）以 MIT License 分发。
+见 third-party/jsoup/LICENSE。
