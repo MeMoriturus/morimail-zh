@@ -100,6 +100,20 @@ ADMIN_HOST="admin.$MORIMAIL_DOMAIN"
 WEBMAIL_HOST="webmail.$MORIMAIL_DOMAIN"
 prompt MORIMAIL_EMAIL "第一个邮箱" "hello@$MORIMAIL_DOMAIN"
 prompt MORIMAIL_VPS_IP "这台服务器的公网 IPv4" "$(curl -4 -s --max-time 5 https://api.ipify.org || true)"
+# 严格校验输入：这些值会拼进生成的配置，只接受规整的域名、邮箱和 IPv4。
+if ! printf '%s' "$MORIMAIL_DOMAIN" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$'; then
+  echo "域名不合规：$MORIMAIL_DOMAIN"; exit 1
+fi
+if ! printf '%s' "$MORIMAIL_EMAIL" | grep -Eq '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'; then
+  echo "邮箱地址不合规：$MORIMAIL_EMAIL"; exit 1
+fi
+case "$MORIMAIL_EMAIL" in
+  *@$MORIMAIL_DOMAIN) ;;
+  *) echo "邮箱必须在 @$MORIMAIL_DOMAIN 下"; exit 1 ;;
+esac
+if ! printf '%s' "$MORIMAIL_VPS_IP" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; then
+  echo "IPv4 地址不合规：$MORIMAIL_VPS_IP"; exit 1
+fi
 if [ -z "${MORIMAIL_MAILBOX_PASSWORD:-}" ]; then
   MORIMAIL_MAILBOX_PASSWORD="$(openssl rand -base64 18 | tr -d '/+=' | head -c 20)"
   GENERATED_MAILBOX_PW=1
@@ -120,6 +134,13 @@ elif [ "$PORT25" = "blocked" ]; then
     prompt RELAY_USER "中继用户名" ""
     prompt RELAY_PASSWORD "中继密码 / SMTP 密钥" ""
   fi
+fi
+
+if [ -n "$RELAY_HOST" ]; then
+  if ! printf '%s' "$RELAY_HOST" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$'; then
+    echo "中继服务器不合规：$RELAY_HOST"; exit 1
+  fi
+  case "$RELAY_PORT" in *[!0-9]*|'') echo "中继端口不合规：$RELAY_PORT"; exit 1 ;; esac
 fi
 
 # 后台管理员密码：只生成一次，绝不覆盖
@@ -348,7 +369,7 @@ if [ "$DRY_RUN" != "1" ]; then
     if docker exec mailserver setup email list >/dev/null 2>&1; then break; fi
     sleep 2
   done
-  if ! docker exec mailserver setup email list 2>/dev/null | grep -q "$MORIMAIL_EMAIL"; then
+  if ! docker exec mailserver setup email list 2>/dev/null | grep -oE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' | grep -Fxq "$MORIMAIL_EMAIL"; then
     docker exec mailserver setup email add "$MORIMAIL_EMAIL" "$MORIMAIL_MAILBOX_PASSWORD"
     ACCOUNT_CREATED=1
   fi

@@ -10,7 +10,7 @@
   WEBMAIL_IMAP_HOST, WEBMAIL_IMAP_PORT （默认 127.0.0.1:993）
   WEBMAIL_SMTP_HOST, WEBMAIL_SMTP_PORT （默认 127.0.0.1:587）
   WEBMAIL_COOKIE_SECURE=1   给会话 cookie 加 Secure（HTTPS 时）
-  WEBMAIL_TLS_VERIFY=1      校验邮局证书（默认仅对本机回环连接放宽）
+  WEBMAIL_TLS_VERIFY=0      仅对本机回环连接放宽证书校验（默认始终校验）
 """
 import datetime
 import email
@@ -39,13 +39,13 @@ IMAP_PORT = int(os.environ.get('WEBMAIL_IMAP_PORT', '993'))
 SMTP_HOST = os.environ.get('WEBMAIL_SMTP_HOST', '127.0.0.1')
 SMTP_PORT = int(os.environ.get('WEBMAIL_SMTP_PORT', '587'))
 COOKIE_SECURE = os.environ.get('WEBMAIL_COOKIE_SECURE', '') == '1'
-TLS_VERIFY = os.environ.get('WEBMAIL_TLS_VERIFY', '') == '1'
+TLS_VERIFY = os.environ.get('WEBMAIL_TLS_VERIFY', '1') != '0'
 LOOPBACK = ('127.0.0.1', 'localhost', '::1')
 
 
 def tls_context(host):
-    """TLS 校验，仅对本机回环连接放宽（邮局证书写的是公网域名，
-    对不上 127.0.0.1；回环连接也没有中间人）。设 WEBMAIL_TLS_VERIFY=1 可强制校验。"""
+    """默认校验 TLS。WEBMAIL_TLS_VERIFY=0 仅对本机回环连接放宽
+    （邮局证书写的是公网域名，对不上 127.0.0.1；回环连接也没有中间人）。"""
     ctx = ssl.create_default_context()
     if not TLS_VERIFY and host in LOOPBACK:
         ctx.check_hostname = False
@@ -60,6 +60,10 @@ FOLDER_ORDER = ['INBOX', 'Trash', 'Junk', 'Sent', 'Drafts']
 FOLDER_RE = re.compile(r'^[A-Za-z0-9._-]+$')
 
 sessions = {}  # sid -> (邮箱, 密码, 过期时间, csrf 令牌)
+# 登录失败限速：按（来源 IP、账号），10 分钟内最多失败 5 次
+LOGIN_FAILS = {}
+LOGIN_FAIL_LIMIT = 5
+LOGIN_FAIL_WINDOW = 600
 
 
 def valid_folder(name):
@@ -564,13 +568,14 @@ def page(title, body, addr=None):
             f'{nav}<h1><a href="/inbox">MoriMail 网页邮箱</a></h1>{body}</div></body></html>')
 
 
-def login_page(err=''):
+def login_page(err='', csrf=''):
     e = f'<div class="err">{esc(err)}</div>' if err else ''
     return ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>登录 · MoriMail</title>{CSS}</head><body><div class="wrap"><div class="loginbox">'
             f'<div class="card"><h1>MoriMail 网页邮箱</h1>{e}'
             '<form method="post" action="/login">'
+            f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
             '<input name="email" placeholder="邮箱地址" autocomplete="username">'
             '<input name="password" type="password" placeholder="密码" autocomplete="current-password">'
             '<button style="width:100%">登 录</button></form></div></div></div></body></html>')
@@ -624,6 +629,39 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def csrf_ok(self, sess, form):
         return bool(sess) and secrets.compare_digest(form.get('csrf', ''), sess[3])
 
+    def cookie_value(self, name):
+        c = http.cookies.SimpleCookie()
+        try:
+            c.load(self.headers.get('Cookie', ''))
+        except Exception:
+            return ''
+        return c[name].value if name in c else ''
+
+    def send_login(self, err='', code=200):
+        tok = secrets.token_urlsafe(24)
+        cookie = f'lcsrf={tok}; Path=/; HttpOnly; SameSite=Lax' + ('; Secure' if COOKIE_SECURE else '')
+        self.send_html(login_page(err, tok), code, cookie)
+
+    def login_csrf_ok(self, form):
+        want = self.cookie_value('lcsrf')
+        return bool(want) and secrets.compare_digest(form.get('csrf', ''), want)
+
+    def login_key(self, addr):
+        return (self.client_address[0], (addr or '').strip().lower())
+
+    def login_throttled(self, addr):
+        key = self.login_key(addr)
+        now = time.time()
+        fails = [x for x in LOGIN_FAILS.get(key, []) if now - x < LOGIN_FAIL_WINDOW]
+        LOGIN_FAILS[key] = fails
+        return len(fails) >= LOGIN_FAIL_LIMIT
+
+    def login_failed(self, addr):
+        LOGIN_FAILS.setdefault(self.login_key(addr), []).append(time.time())
+
+    def login_succeeded(self, addr):
+        LOGIN_FAILS.pop(self.login_key(addr), None)
+
     def read_form(self):
         n = int(self.headers.get('Content-Length') or 0)
         raw = self.rfile.read(min(n, 2 * 1024 * 1024)).decode('utf-8', 'ignore')
@@ -643,7 +681,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         if path in ('/', '/inbox'):
             if not sess:
-                return self.send_html(login_page())
+                return self.send_login()
             _, addr, pw, csrf = sess
             folder = valid_folder(q.get('folder', ['INBOX'])[0])
             try:
@@ -820,13 +858,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/login':
             f = self.read_form()
             addr = f.get('email', '').strip()
+            if not self.login_csrf_ok(f) or self.login_throttled(addr):
+                if self.login_throttled(addr):
+                    time.sleep(5)
+                return self.send_login('邮箱或密码不对，再试一次。', 401)
             pw = f.get('password', '').strip()  # 手机键盘容易带空格，前后空格忽略
             try:
                 m = imap_conn(addr, pw)
                 m.logout()
             except Exception:
+                self.login_failed(addr)
                 time.sleep(1)
-                return self.send_html(login_page('邮箱或密码不对，再试一次。'))
+                return self.send_login('邮箱或密码不对，再试一次。', 401)
+            self.login_succeeded(addr)
             sid = secrets.token_urlsafe(32)
             sessions[sid] = (addr, pw, time.time() + SESSION_TTL, secrets.token_urlsafe(24))
             secure = '; Secure' if COOKIE_SECURE else ''
